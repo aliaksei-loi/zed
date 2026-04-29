@@ -151,6 +151,14 @@ impl ActiveEntry {
     }
 }
 
+// Fields are read by phase 2 to find the matching thread row.
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+struct LastFocusedThread {
+    thread_id: agent_ui::ThreadId,
+    session_id: Option<acp::SessionId>,
+}
+
 #[derive(Clone, Debug)]
 struct ActiveThreadInfo {
     session_id: acp::SessionId,
@@ -470,6 +478,9 @@ pub struct Sidebar {
     selection: Option<usize>,
     /// Tracks which sidebar entry is currently active (highlighted).
     active_entry: Option<ActiveEntry>,
+    // Used by phase 2 to keep one thread visible under collapsed groups.
+    #[allow(dead_code)]
+    last_focused_per_group: HashMap<ProjectGroupKey, LastFocusedThread>,
     hovered_thread_index: Option<usize>,
 
     /// Updated only in response to explicit user actions (clicking a
@@ -568,6 +579,7 @@ impl Sidebar {
             contents: SidebarContents::default(),
             selection: None,
             active_entry: None,
+            last_focused_per_group: HashMap::new(),
             hovered_thread_index: None,
 
             thread_last_accessed: HashMap::new(),
@@ -829,11 +841,13 @@ impl Sidebar {
                 let session_id = panel
                     .active_agent_thread(cx)
                     .map(|thread| thread.read(cx).session_id().clone());
-                self.active_entry = Some(ActiveEntry {
+                let entry = ActiveEntry {
                     thread_id: pending_thread_id,
                     session_id,
                     workspace: active_workspace,
-                });
+                };
+                self.record_last_focused(&entry, cx);
+                self.active_entry = Some(entry);
                 self.pending_thread_activation = None;
                 return true;
             }
@@ -850,15 +864,33 @@ impl Sidebar {
                 let session_id = panel
                     .active_agent_thread(cx)
                     .map(|thread| thread.read(cx).session_id().clone());
-                self.active_entry = Some(ActiveEntry {
+                let entry = ActiveEntry {
                     thread_id,
                     session_id,
                     workspace: active_workspace,
-                });
+                };
+                self.record_last_focused(&entry, cx);
+                self.active_entry = Some(entry);
             }
         }
 
         false
+    }
+
+    fn record_last_focused(&mut self, entry: &ActiveEntry, cx: &App) {
+        let Some(multi_workspace) = self.multi_workspace.upgrade() else {
+            return;
+        };
+        let group_key = multi_workspace
+            .read(cx)
+            .project_group_key_for_workspace(&entry.workspace, cx);
+        self.last_focused_per_group.insert(
+            group_key,
+            LastFocusedThread {
+                thread_id: entry.thread_id,
+                session_id: entry.session_id.clone(),
+            },
+        );
     }
 
     fn observe_docks(&mut self, workspace: &Entity<Workspace>, cx: &mut Context<Self>) {
