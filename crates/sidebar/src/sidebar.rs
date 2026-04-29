@@ -139,20 +139,24 @@ impl ActiveEntry {
     fn matches_entry(&self, entry: &ListEntry) -> bool {
         match entry {
             ListEntry::Thread(thread) => {
-                self.thread_id == thread.metadata.thread_id
-                    || self
-                        .session_id
-                        .as_ref()
-                        .zip(thread.metadata.session_id.as_ref())
-                        .is_some_and(|(a, b)| a == b)
+                thread_matches_ids(thread, &self.thread_id, self.session_id.as_ref())
             }
             _ => false,
         }
     }
 }
 
-// Fields are read by phase 2 to find the matching thread row.
-#[allow(dead_code)]
+fn thread_matches_ids(
+    thread: &ThreadEntry,
+    thread_id: &agent_ui::ThreadId,
+    session_id: Option<&acp::SessionId>,
+) -> bool {
+    thread.metadata.thread_id == *thread_id
+        || session_id
+            .zip(thread.metadata.session_id.as_ref())
+            .is_some_and(|(a, b)| a == b)
+}
+
 #[derive(Clone, Debug)]
 struct LastFocusedThread {
     thread_id: agent_ui::ThreadId,
@@ -478,8 +482,8 @@ pub struct Sidebar {
     selection: Option<usize>,
     /// Tracks which sidebar entry is currently active (highlighted).
     active_entry: Option<ActiveEntry>,
-    // Used by phase 2 to keep one thread visible under collapsed groups.
-    #[allow(dead_code)]
+    /// Per-project-group memory of the last focused thread, used to
+    /// keep one thread visible under collapsed group headers.
     last_focused_per_group: HashMap<ProjectGroupKey, LastFocusedThread>,
     hovered_thread_index: Option<usize>,
 
@@ -1110,7 +1114,6 @@ impl Sidebar {
             let label = group_key.display_name(&path_detail_map);
 
             let is_collapsed = self.is_group_collapsed(group_key, cx);
-            let should_load_threads = !is_collapsed || !query.is_empty();
 
             let is_active = active_workspace
                 .as_ref()
@@ -1127,206 +1130,194 @@ impl Sidebar {
             let mut waiting_thread_count: usize = 0;
             let group_host = group_key.host();
 
-            if should_load_threads {
-                let thread_store = ThreadMetadataStore::global(cx);
+            let thread_store = ThreadMetadataStore::global(cx);
 
-                // Build a lookup from workspace root paths to their workspace
-                // entity, used to assign ThreadEntryWorkspace::Open for threads
-                // whose folder_paths match an open workspace.
-                let workspace_by_path_list: HashMap<PathList, &Entity<Workspace>> =
-                    group_workspaces
-                        .iter()
-                        .map(|ws| (workspace_path_list(ws, cx), ws))
-                        .collect();
+            // Build a lookup from workspace root paths to their workspace
+            // entity, used to assign ThreadEntryWorkspace::Open for threads
+            // whose folder_paths match an open workspace.
+            let workspace_by_path_list: HashMap<PathList, &Entity<Workspace>> = group_workspaces
+                .iter()
+                .map(|ws| (workspace_path_list(ws, cx), ws))
+                .collect();
 
-                // Resolve a ThreadEntryWorkspace for a thread row. If any open
-                // workspace's root paths match the thread's folder_paths, use
-                // Open; otherwise use Closed.
-                let resolve_workspace = |row: &ThreadMetadata| -> ThreadEntryWorkspace {
-                    workspace_by_path_list
-                        .get(row.folder_paths())
-                        .map(|ws| ThreadEntryWorkspace::Open((*ws).clone()))
-                        .unwrap_or_else(|| ThreadEntryWorkspace::Closed {
-                            folder_paths: row.folder_paths().clone(),
-                            project_group_key: group_key.clone(),
-                        })
+            // Resolve a ThreadEntryWorkspace for a thread row. If any open
+            // workspace's root paths match the thread's folder_paths, use
+            // Open; otherwise use Closed.
+            let resolve_workspace = |row: &ThreadMetadata| -> ThreadEntryWorkspace {
+                workspace_by_path_list
+                    .get(row.folder_paths())
+                    .map(|ws| ThreadEntryWorkspace::Open((*ws).clone()))
+                    .unwrap_or_else(|| ThreadEntryWorkspace::Closed {
+                        folder_paths: row.folder_paths().clone(),
+                        project_group_key: group_key.clone(),
+                    })
+            };
+
+            // Build a ThreadEntry from a metadata row.
+            let make_thread_entry =
+                |row: ThreadMetadata, workspace: ThreadEntryWorkspace| -> ThreadEntry {
+                    let (icon, icon_from_external_svg) = resolve_agent_icon(&row.agent_id);
+                    let worktrees =
+                        worktree_info_from_thread_paths(&row.worktree_paths, &branch_by_path);
+                    ThreadEntry {
+                        metadata: row,
+                        icon,
+                        icon_from_external_svg,
+                        status: AgentThreadStatus::default(),
+                        workspace,
+                        is_live: false,
+                        is_background: false,
+                        is_title_generating: false,
+                        highlight_positions: Vec::new(),
+                        worktrees,
+                        diff_stats: DiffStats::default(),
+                    }
                 };
 
-                // Build a ThreadEntry from a metadata row.
-                let make_thread_entry =
-                    |row: ThreadMetadata, workspace: ThreadEntryWorkspace| -> ThreadEntry {
-                        let (icon, icon_from_external_svg) = resolve_agent_icon(&row.agent_id);
-                        let worktrees =
-                            worktree_info_from_thread_paths(&row.worktree_paths, &branch_by_path);
-                        ThreadEntry {
-                            metadata: row,
-                            icon,
-                            icon_from_external_svg,
-                            status: AgentThreadStatus::default(),
-                            workspace,
-                            is_live: false,
-                            is_background: false,
-                            is_title_generating: false,
-                            highlight_positions: Vec::new(),
-                            worktrees,
-                            diff_stats: DiffStats::default(),
-                        }
-                    };
+            // Main code path: one query per group via main_worktree_paths.
+            // The main_worktree_paths column is set on all new threads and
+            // points to the group's canonical paths regardless of which
+            // linked worktree the thread was opened in.
+            for row in thread_store
+                .read(cx)
+                .entries_for_main_worktree_path(group_key.path_list(), group_host.as_ref())
+                .cloned()
+            {
+                if !seen_thread_ids.insert(row.thread_id) {
+                    continue;
+                }
+                let workspace = resolve_workspace(&row);
+                threads.push(make_thread_entry(row, workspace));
+            }
 
-                // Main code path: one query per group via main_worktree_paths.
-                // The main_worktree_paths column is set on all new threads and
-                // points to the group's canonical paths regardless of which
-                // linked worktree the thread was opened in.
+            // Legacy threads did not have `main_worktree_paths` populated, so they
+            // must be queried by their `folder_paths`.
+
+            // Load any legacy threads for the main worktrees of this project group.
+            for row in thread_store
+                .read(cx)
+                .entries_for_path(group_key.path_list(), group_host.as_ref())
+                .cloned()
+            {
+                if !seen_thread_ids.insert(row.thread_id) {
+                    continue;
+                }
+                let workspace = resolve_workspace(&row);
+                threads.push(make_thread_entry(row, workspace));
+            }
+
+            // Also surface any thread whose `folder_paths` equals
+            // one of this group's open workspaces' root paths.
+            // The three lookups above can all miss when the
+            // thread's stored `main_worktree_paths` disagree with
+            // the group key (for example, a stale row whose main
+            // paths equal its folder paths for a linked-worktree
+            // workspace). The thread will be rewritten into the
+            // correct shape the next time `handle_conversation_event`
+            // fires, but until then the sidebar should still show
+            // it under the group whose workspace it actually
+            // belongs to.
+            for ws in group_workspaces {
+                let ws_paths = workspace_path_list(ws, cx);
+                if ws_paths.paths().is_empty() {
+                    continue;
+                }
                 for row in thread_store
                     .read(cx)
-                    .entries_for_main_worktree_path(group_key.path_list(), group_host.as_ref())
+                    .entries_for_path(&ws_paths, group_host.as_ref())
                     .cloned()
                 {
                     if !seen_thread_ids.insert(row.thread_id) {
                         continue;
                     }
-                    let workspace = resolve_workspace(&row);
-                    threads.push(make_thread_entry(row, workspace));
+                    threads.push(make_thread_entry(
+                        row,
+                        ThreadEntryWorkspace::Open(ws.clone()),
+                    ));
                 }
+            }
 
-                // Legacy threads did not have `main_worktree_paths` populated, so they
-                // must be queried by their `folder_paths`.
-
-                // Load any legacy threads for the main worktrees of this project group.
-                for row in thread_store
-                    .read(cx)
-                    .entries_for_path(group_key.path_list(), group_host.as_ref())
-                    .cloned()
-                {
-                    if !seen_thread_ids.insert(row.thread_id) {
-                        continue;
-                    }
-                    let workspace = resolve_workspace(&row);
-                    threads.push(make_thread_entry(row, workspace));
+            // Load any legacy threads for any single linked wortree of this project group.
+            let mut linked_worktree_paths = HashSet::new();
+            for workspace in group_workspaces {
+                if workspace.read(cx).visible_worktrees(cx).count() != 1 {
+                    continue;
                 }
-
-                // Also surface any thread whose `folder_paths` equals
-                // one of this group's open workspaces' root paths.
-                // The three lookups above can all miss when the
-                // thread's stored `main_worktree_paths` disagree with
-                // the group key (for example, a stale row whose main
-                // paths equal its folder paths for a linked-worktree
-                // workspace). The thread will be rewritten into the
-                // correct shape the next time `handle_conversation_event`
-                // fires, but until then the sidebar should still show
-                // it under the group whose workspace it actually
-                // belongs to.
-                for ws in group_workspaces {
-                    let ws_paths = workspace_path_list(ws, cx);
-                    if ws_paths.paths().is_empty() {
-                        continue;
-                    }
-                    for row in thread_store
-                        .read(cx)
-                        .entries_for_path(&ws_paths, group_host.as_ref())
-                        .cloned()
-                    {
-                        if !seen_thread_ids.insert(row.thread_id) {
-                            continue;
-                        }
-                        threads.push(make_thread_entry(
-                            row,
-                            ThreadEntryWorkspace::Open(ws.clone()),
-                        ));
-                    }
-                }
-
-                // Load any legacy threads for any single linked wortree of this project group.
-                let mut linked_worktree_paths = HashSet::new();
-                for workspace in group_workspaces {
-                    if workspace.read(cx).visible_worktrees(cx).count() != 1 {
-                        continue;
-                    }
-                    for snapshot in root_repository_snapshots(workspace, cx) {
-                        for linked_worktree in snapshot.linked_worktrees() {
-                            linked_worktree_paths.insert(linked_worktree.path.clone());
-                        }
-                    }
-                }
-                for path in linked_worktree_paths {
-                    let worktree_path_list = PathList::new(std::slice::from_ref(&path));
-                    for row in thread_store
-                        .read(cx)
-                        .entries_for_path(&worktree_path_list, group_host.as_ref())
-                        .cloned()
-                    {
-                        if !seen_thread_ids.insert(row.thread_id) {
-                            continue;
-                        }
-                        threads.push(make_thread_entry(
-                            row,
-                            ThreadEntryWorkspace::Closed {
-                                folder_paths: worktree_path_list.clone(),
-                                project_group_key: group_key.clone(),
-                            },
-                        ));
-                    }
-                }
-
-                // Build a lookup from live_infos and compute running/waiting
-                // counts in a single pass.
-                let mut live_info_by_session: HashMap<&acp::SessionId, &ActiveThreadInfo> =
-                    HashMap::new();
-                for info in &live_infos {
-                    live_info_by_session.insert(&info.session_id, info);
-                    if info.status == AgentThreadStatus::Running {
-                        has_running_threads = true;
-                    }
-                    if info.status == AgentThreadStatus::WaitingForConfirmation {
-                        waiting_thread_count += 1;
-                    }
-                }
-
-                // Merge live info into threads and update notification state
-                // in a single pass.
-                for thread in &mut threads {
-                    if let Some(session_id) = &thread.metadata.session_id {
-                        if let Some(info) = live_info_by_session.get(session_id) {
-                            thread.apply_active_info(info);
-                        }
-                    }
-
-                    let session_id = &thread.metadata.session_id;
-                    let is_active_thread = self.active_entry.as_ref().is_some_and(|entry| {
-                        entry.is_active_thread(&thread.metadata.thread_id)
-                            && active_workspace
-                                .as_ref()
-                                .is_some_and(|active| active == entry.workspace())
-                    });
-
-                    if thread.status == AgentThreadStatus::Completed
-                        && !is_active_thread
-                        && session_id.as_ref().and_then(|sid| old_statuses.get(sid))
-                            == Some(&AgentThreadStatus::Running)
-                    {
-                        notified_threads.insert(thread.metadata.thread_id);
-                    }
-
-                    if is_active_thread && !thread.is_background {
-                        notified_threads.remove(&thread.metadata.thread_id);
-                    }
-                }
-
-                threads.sort_by(|a, b| {
-                    let a_time = Self::thread_display_time(&a.metadata);
-                    let b_time = Self::thread_display_time(&b.metadata);
-                    b_time.cmp(&a_time)
-                });
-            } else {
-                for info in live_infos {
-                    if info.status == AgentThreadStatus::Running {
-                        has_running_threads = true;
-                    }
-                    if info.status == AgentThreadStatus::WaitingForConfirmation {
-                        waiting_thread_count += 1;
+                for snapshot in root_repository_snapshots(workspace, cx) {
+                    for linked_worktree in snapshot.linked_worktrees() {
+                        linked_worktree_paths.insert(linked_worktree.path.clone());
                     }
                 }
             }
+            for path in linked_worktree_paths {
+                let worktree_path_list = PathList::new(std::slice::from_ref(&path));
+                for row in thread_store
+                    .read(cx)
+                    .entries_for_path(&worktree_path_list, group_host.as_ref())
+                    .cloned()
+                {
+                    if !seen_thread_ids.insert(row.thread_id) {
+                        continue;
+                    }
+                    threads.push(make_thread_entry(
+                        row,
+                        ThreadEntryWorkspace::Closed {
+                            folder_paths: worktree_path_list.clone(),
+                            project_group_key: group_key.clone(),
+                        },
+                    ));
+                }
+            }
+
+            // Build a lookup from live_infos and compute running/waiting
+            // counts in a single pass.
+            let mut live_info_by_session: HashMap<&acp::SessionId, &ActiveThreadInfo> =
+                HashMap::new();
+            for info in &live_infos {
+                live_info_by_session.insert(&info.session_id, info);
+                if info.status == AgentThreadStatus::Running {
+                    has_running_threads = true;
+                }
+                if info.status == AgentThreadStatus::WaitingForConfirmation {
+                    waiting_thread_count += 1;
+                }
+            }
+
+            // Merge live info into threads and update notification state
+            // in a single pass.
+            for thread in &mut threads {
+                if let Some(session_id) = &thread.metadata.session_id {
+                    if let Some(info) = live_info_by_session.get(session_id) {
+                        thread.apply_active_info(info);
+                    }
+                }
+
+                let session_id = &thread.metadata.session_id;
+                let is_active_thread = self.active_entry.as_ref().is_some_and(|entry| {
+                    entry.is_active_thread(&thread.metadata.thread_id)
+                        && active_workspace
+                            .as_ref()
+                            .is_some_and(|active| active == entry.workspace())
+                });
+
+                if thread.status == AgentThreadStatus::Completed
+                    && !is_active_thread
+                    && session_id.as_ref().and_then(|sid| old_statuses.get(sid))
+                        == Some(&AgentThreadStatus::Running)
+                {
+                    notified_threads.insert(thread.metadata.thread_id);
+                }
+
+                if is_active_thread && !thread.is_background {
+                    notified_threads.remove(&thread.metadata.thread_id);
+                }
+            }
+
+            threads.sort_by(|a, b| {
+                let a_time = Self::thread_display_time(&a.metadata);
+                let b_time = Self::thread_display_time(&b.metadata);
+                b_time.cmp(&a_time)
+            });
 
             let has_threads = if !threads.is_empty() {
                 true
@@ -1410,6 +1401,21 @@ impl Sidebar {
                 });
 
                 if is_collapsed {
+                    if let Some(last_focused) = self.last_focused_per_group.get(group_key) {
+                        if let Some(thread) = threads.into_iter().find(|thread| {
+                            thread_matches_ids(
+                                thread,
+                                &last_focused.thread_id,
+                                last_focused.session_id.as_ref(),
+                            )
+                        }) {
+                            if let Some(sid) = &thread.metadata.session_id {
+                                current_session_ids.insert(sid.clone());
+                            }
+                            current_thread_ids.insert(thread.metadata.thread_id);
+                            entries.push(thread.into());
+                        }
+                    }
                     continue;
                 }
 
