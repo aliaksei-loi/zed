@@ -1401,20 +1401,22 @@ impl Sidebar {
                 });
 
                 if is_collapsed {
-                    if let Some(last_focused) = self.last_focused_per_group.get(group_key) {
-                        if let Some(thread) = threads.into_iter().find(|thread| {
+                    if threads.len() > 1
+                        && let Some(last_focused) =
+                            self.last_focused_per_group.get(group_key)
+                        && let Some(thread) = threads.into_iter().find(|thread| {
                             thread_matches_ids(
                                 thread,
                                 &last_focused.thread_id,
                                 last_focused.session_id.as_ref(),
                             )
-                        }) {
-                            if let Some(sid) = &thread.metadata.session_id {
-                                current_session_ids.insert(sid.clone());
-                            }
-                            current_thread_ids.insert(thread.metadata.thread_id);
-                            entries.push(thread.into());
+                        })
+                    {
+                        if let Some(sid) = &thread.metadata.session_id {
+                            current_session_ids.insert(sid.clone());
                         }
+                        current_thread_ids.insert(thread.metadata.thread_id);
+                        entries.push(thread.into());
                     }
                     continue;
                 }
